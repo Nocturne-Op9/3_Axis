@@ -23,27 +23,20 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "stdio.h"
+#include "stdlib.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-//typedef struct {
-//    uint32_t arr_slow;     // 시작(저속) ARR
-//    uint32_t arr_fast;     // 최대(고속) ARR
-//    uint32_t ramp_steps;   // 가속/감속에 쓸 스텝 수
-//    uint32_t total_steps;  // 이번 이동 총 스텝
-//    uint32_t arr_cur;      // 현재 ARR
-//} Ramp_t;
 typedef struct {
     uint32_t arr_slow;
     uint32_t arr_fast;
-    uint32_t ramp_steps;
+//    uint32_t ramp_steps;
 
     uint32_t total_steps;
     uint32_t arr_cur;
 
     uint32_t diff;         // slow-fast
-    uint32_t slope_q16;    // (diff<<16)/R  : 이동 시작 시 1회 계산
 } Ramp_t;
 /* USER CODE END PTD */
 
@@ -62,10 +55,7 @@ typedef struct {
 
 /* Private variables ---------------------------------------------------------*/
 
-TIM_HandleTypeDef htim2;
-TIM_HandleTypeDef htim3;
-TIM_HandleTypeDef htim4;
-TIM_HandleTypeDef htim5;
+TIM_HandleTypeDef htim9;
 
 UART_HandleTypeDef huart3;
 
@@ -84,21 +74,6 @@ const osThreadAttr_t myTask02_attributes = {
   .priority = (osPriority_t) osPriorityNormal,
 };
 /* USER CODE BEGIN PV */
-volatile uint32_t step_count_tim2 = 0;
-volatile uint32_t step_count_tim3 = 0;
-volatile uint32_t step_count_tim4 = 0;
-volatile uint32_t step_count_tim5 = 0;
-
-volatile uint32_t step_target_tim2 = 0;
-volatile uint32_t step_target_tim3 = 0;
-volatile uint32_t step_target_tim4 = 0;
-volatile uint32_t step_target_tim5 = 0;
-
-volatile uint8_t  tim2_running = 0;
-volatile uint8_t  tim3_running = 0;
-volatile uint8_t  tim4_running = 0;
-volatile uint8_t  tim5_running = 0;
-
 // 현재 좌표 저장 및 이동 플래그
 volatile int32_t cur_x_mm = 0;
 volatile int32_t cur_y_mm = 0;
@@ -111,9 +86,7 @@ volatile int32_t pending_dz_mm = 0;
 volatile uint8_t move_in_progress = 0;
 
 /*가속을 위한 변수*/
-volatile Ramp_t ramp_x = { .arr_slow=1999, .arr_fast=199, .ramp_steps=400 }; // 249, 400
-volatile Ramp_t ramp_y = { .arr_slow=1999, .arr_fast=199, .ramp_steps=400 };
-volatile Ramp_t ramp_z = { .arr_slow=1999, .arr_fast=199, .ramp_steps=400 };
+volatile Ramp_t ramp_x = { .arr_slow=199, .arr_fast=199};	// , .ramp_steps=400
 
 // UART 좌표 통신 =======================================
 static uint8_t  rx_ch;
@@ -124,40 +97,46 @@ static uint32_t rx_idx = 0;
 /* 파싱된 좌표 전달용 */
 volatile int32_t uart_x, uart_y, uart_z;
 volatile uint8_t uart_cmd_ready = 0;
+
+/*===========직선 보간용 변수=============*/
+volatile uint32_t linear_total_steps = 0;
+volatile uint32_t linear_step_index = 0;
+
+volatile uint32_t linear_sx = 0;
+volatile uint32_t linear_sy = 0;
+volatile uint32_t linear_sz = 0;
+
+volatile int32_t err_x = 0;
+volatile int32_t err_y = 0;
+volatile int32_t err_z = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MPU_Config(void);
 static void MX_GPIO_Init(void);
-static void MX_TIM2_Init(void);
-static void MX_TIM3_Init(void);
-static void MX_TIM4_Init(void);
-static void MX_TIM5_Init(void);
 static void MX_USART3_UART_Init(void);
+static void MX_TIM9_Init(void);
 void StartDefaultTask(void *argument);
 void StartTask02(void *argument);
 
 /* USER CODE BEGIN PFP */
 static inline uint32_t mm_to_steps(float mm);
 
-static void start_x_move_mm(int32_t dx_mm);
-static void start_y_move_mm(int32_t dy_mm);
-static void start_z_move_mm(int32_t dz_mm);
-
-static void update_motion_done(void);
-
-void MoveToXYZ_mm(int32_t x_mm, int32_t y_mm, int32_t z_mm);
-
 // 가속 함수
 static inline void tim_set_arr_ccr50(TIM_HandleTypeDef *htim, uint32_t arr);
-static inline void ramp_update(volatile Ramp_t *r, uint32_t step_now, TIM_HandleTypeDef *htim);
 
 // 최적화
 static inline void ramp_prepare(volatile Ramp_t *r, uint32_t total_steps);
 static inline void ramp_update_fast(volatile Ramp_t *r, uint32_t step_now, TIM_HandleTypeDef *htim);
-//static inline void motion_finish_if_all_done_from_isr(void);
 
+// 동작 정리
+static void WaitMoveDone(void);
+void PickAndPlace_mm(int32_t pick_x, int32_t pick_y, int32_t place_x, int32_t place_y);
+
+// 직선 보간
+void MoveLinearXYZ_mm(int32_t x_mm, int32_t y_mm, int32_t z_mm);
+static inline void STEP_PULSE(GPIO_TypeDef *port, uint16_t pin);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -197,11 +176,8 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
-  MX_TIM2_Init();
-  MX_TIM3_Init();
-  MX_TIM4_Init();
-  MX_TIM5_Init();
   MX_USART3_UART_Init();
+  MX_TIM9_Init();
   /* USER CODE BEGIN 2 */
   HAL_UART_Receive_IT(&huart3, &rx_ch, 1);
   // Y1
@@ -307,46 +283,39 @@ void SystemClock_Config(void)
 }
 
 /**
-  * @brief TIM2 Initialization Function
+  * @brief TIM9 Initialization Function
   * @param None
   * @retval None
   */
-static void MX_TIM2_Init(void)
+static void MX_TIM9_Init(void)
 {
 
-  /* USER CODE BEGIN TIM2_Init 0 */
+  /* USER CODE BEGIN TIM9_Init 0 */
 
-  /* USER CODE END TIM2_Init 0 */
+  /* USER CODE END TIM9_Init 0 */
 
   TIM_ClockConfigTypeDef sClockSourceConfig = {0};
-  TIM_MasterConfigTypeDef sMasterConfig = {0};
   TIM_OC_InitTypeDef sConfigOC = {0};
 
-  /* USER CODE BEGIN TIM2_Init 1 */
+  /* USER CODE BEGIN TIM9_Init 1 */
 
-  /* USER CODE END TIM2_Init 1 */
-  htim2.Instance = TIM2;
-  htim2.Init.Prescaler = 15;
-  htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim2.Init.Period = 1999;
-  htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
-  htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
-  if (HAL_TIM_Base_Init(&htim2) != HAL_OK)
+  /* USER CODE END TIM9_Init 1 */
+  htim9.Instance = TIM9;
+  htim9.Init.Prescaler = 15;
+  htim9.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim9.Init.Period = 1999;
+  htim9.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim9.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(&htim9) != HAL_OK)
   {
     Error_Handler();
   }
   sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
-  if (HAL_TIM_ConfigClockSource(&htim2, &sClockSourceConfig) != HAL_OK)
+  if (HAL_TIM_ConfigClockSource(&htim9, &sClockSourceConfig) != HAL_OK)
   {
     Error_Handler();
   }
-  if (HAL_TIM_PWM_Init(&htim2) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
-  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
-  if (HAL_TIMEx_MasterConfigSynchronization(&htim2, &sMasterConfig) != HAL_OK)
+  if (HAL_TIM_PWM_Init(&htim9) != HAL_OK)
   {
     Error_Handler();
   }
@@ -354,191 +323,14 @@ static void MX_TIM2_Init(void)
   sConfigOC.Pulse = 999;
   sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
   sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
-  if (HAL_TIM_PWM_ConfigChannel(&htim2, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
+  if (HAL_TIM_PWM_ConfigChannel(&htim9, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
   {
     Error_Handler();
   }
-  /* USER CODE BEGIN TIM2_Init 2 */
+  /* USER CODE BEGIN TIM9_Init 2 */
 
-  /* USER CODE END TIM2_Init 2 */
-  HAL_TIM_MspPostInit(&htim2);
-
-}
-
-/**
-  * @brief TIM3 Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_TIM3_Init(void)
-{
-
-  /* USER CODE BEGIN TIM3_Init 0 */
-
-  /* USER CODE END TIM3_Init 0 */
-
-  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
-  TIM_MasterConfigTypeDef sMasterConfig = {0};
-  TIM_OC_InitTypeDef sConfigOC = {0};
-
-  /* USER CODE BEGIN TIM3_Init 1 */
-
-  /* USER CODE END TIM3_Init 1 */
-  htim3.Instance = TIM3;
-  htim3.Init.Prescaler = 15;
-  htim3.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim3.Init.Period = 1999;
-  htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
-  htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
-  if (HAL_TIM_Base_Init(&htim3) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
-  if (HAL_TIM_ConfigClockSource(&htim3, &sClockSourceConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  if (HAL_TIM_PWM_Init(&htim3) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
-  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
-  if (HAL_TIMEx_MasterConfigSynchronization(&htim3, &sMasterConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sConfigOC.OCMode = TIM_OCMODE_PWM1;
-  sConfigOC.Pulse = 999;
-  sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
-  sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
-  if (HAL_TIM_PWM_ConfigChannel(&htim3, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN TIM3_Init 2 */
-
-  /* USER CODE END TIM3_Init 2 */
-  HAL_TIM_MspPostInit(&htim3);
-
-}
-
-/**
-  * @brief TIM4 Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_TIM4_Init(void)
-{
-
-  /* USER CODE BEGIN TIM4_Init 0 */
-
-  /* USER CODE END TIM4_Init 0 */
-
-  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
-  TIM_MasterConfigTypeDef sMasterConfig = {0};
-  TIM_OC_InitTypeDef sConfigOC = {0};
-
-  /* USER CODE BEGIN TIM4_Init 1 */
-
-  /* USER CODE END TIM4_Init 1 */
-  htim4.Instance = TIM4;
-  htim4.Init.Prescaler = 15;
-  htim4.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim4.Init.Period = 1999;
-  htim4.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
-  htim4.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
-  if (HAL_TIM_Base_Init(&htim4) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
-  if (HAL_TIM_ConfigClockSource(&htim4, &sClockSourceConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  if (HAL_TIM_PWM_Init(&htim4) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
-  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
-  if (HAL_TIMEx_MasterConfigSynchronization(&htim4, &sMasterConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sConfigOC.OCMode = TIM_OCMODE_PWM1;
-  sConfigOC.Pulse = 999;
-  sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
-  sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
-  if (HAL_TIM_PWM_ConfigChannel(&htim4, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN TIM4_Init 2 */
-
-  /* USER CODE END TIM4_Init 2 */
-  HAL_TIM_MspPostInit(&htim4);
-
-}
-
-/**
-  * @brief TIM5 Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_TIM5_Init(void)
-{
-
-  /* USER CODE BEGIN TIM5_Init 0 */
-
-  /* USER CODE END TIM5_Init 0 */
-
-  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
-  TIM_MasterConfigTypeDef sMasterConfig = {0};
-  TIM_OC_InitTypeDef sConfigOC = {0};
-
-  /* USER CODE BEGIN TIM5_Init 1 */
-
-  /* USER CODE END TIM5_Init 1 */
-  htim5.Instance = TIM5;
-  htim5.Init.Prescaler = 15;
-  htim5.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim5.Init.Period = 1999;
-  htim5.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
-  htim5.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
-  if (HAL_TIM_Base_Init(&htim5) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
-  if (HAL_TIM_ConfigClockSource(&htim5, &sClockSourceConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  if (HAL_TIM_PWM_Init(&htim5) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
-  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
-  if (HAL_TIMEx_MasterConfigSynchronization(&htim5, &sMasterConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sConfigOC.OCMode = TIM_OCMODE_PWM1;
-  sConfigOC.Pulse = 999;
-  sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
-  sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
-  if (HAL_TIM_PWM_ConfigChannel(&htim5, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN TIM5_Init 2 */
-
-  /* USER CODE END TIM5_Init 2 */
-  HAL_TIM_MspPostInit(&htim5);
+  /* USER CODE END TIM9_Init 2 */
+  HAL_TIM_MspPostInit(&htim9);
 
 }
 
@@ -589,36 +381,47 @@ static void MX_GPIO_Init(void)
 /* USER CODE END MX_GPIO_Init_1 */
 
   /* GPIO Ports Clock Enable */
+  __HAL_RCC_GPIOE_CLK_ENABLE();
   __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOD_CLK_ENABLE();
   __HAL_RCC_GPIOG_CLK_ENABLE();
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOG, GPIO_PIN_2, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_0|GPIO_PIN_5|GPIO_PIN_6, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOD, GPIO_PIN_0|GPIO_PIN_1|GPIO_PIN_3|GPIO_PIN_4
-                          |GPIO_PIN_5|GPIO_PIN_6|GPIO_PIN_7, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOD, GPIO_PIN_12|GPIO_PIN_0|GPIO_PIN_1|GPIO_PIN_3
+                          |GPIO_PIN_4|GPIO_PIN_5|GPIO_PIN_6|GPIO_PIN_7, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOG, GPIO_PIN_2, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8, GPIO_PIN_RESET);
 
-  /*Configure GPIO pin : PG2 */
-  GPIO_InitStruct.Pin = GPIO_PIN_2;
+  /*Configure GPIO pins : PA0 PA5 PA6 */
+  GPIO_InitStruct.Pin = GPIO_PIN_0|GPIO_PIN_5|GPIO_PIN_6;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(GPIOG, &GPIO_InitStruct);
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : PD0 PD1 PD3 PD4
-                           PD5 PD6 PD7 */
-  GPIO_InitStruct.Pin = GPIO_PIN_0|GPIO_PIN_1|GPIO_PIN_3|GPIO_PIN_4
-                          |GPIO_PIN_5|GPIO_PIN_6|GPIO_PIN_7;
+  /*Configure GPIO pins : PD12 PD0 PD1 PD3
+                           PD4 PD5 PD6 PD7 */
+  GPIO_InitStruct.Pin = GPIO_PIN_12|GPIO_PIN_0|GPIO_PIN_1|GPIO_PIN_3
+                          |GPIO_PIN_4|GPIO_PIN_5|GPIO_PIN_6|GPIO_PIN_7;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
   HAL_GPIO_Init(GPIOD, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : PG2 */
+  GPIO_InitStruct.Pin = GPIO_PIN_2;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
+  HAL_GPIO_Init(GPIOG, &GPIO_InitStruct);
 
   /*Configure GPIO pin : PB8 */
   GPIO_InitStruct.Pin = GPIO_PIN_8;
@@ -632,37 +435,6 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
-// mm 최적화
-//static inline uint32_t mm_to_steps_u32(uint32_t mm_u32)
-//{
-//    const float mm_per_rev   = (BELT_PITCH_MM * PULLEY_TEETH);
-//    const float steps_per_mm = ((float)STEPS_PER_REV) / mm_per_rev;
-//
-//    float steps_f = (float)mm_u32 * steps_per_mm;
-//    uint32_t steps = (uint32_t)(steps_f + 0.5f);
-//    return (steps == 0U) ? 1U : steps;
-//}
-
-/* 이동 완료 체크 + 좌표 갱신은 Task에서 폴링해서 처리 */
-static void update_motion_done(void)
-{
-	if (!move_in_progress) return;
-
-	// X: TIM4, Y: TIM3+TIM5 모두 끝났는지
-	if ((tim2_running == 0) && (tim3_running == 0) && (tim4_running == 0) && (tim5_running == 0))
-	{
-		cur_x_mm += pending_dx_mm;
-		cur_y_mm += pending_dy_mm;
-		cur_z_mm += pending_dz_mm;
-
-		pending_dx_mm = 0;
-		pending_dy_mm = 0;
-		pending_dz_mm = 0;
-
-		move_in_progress = 0;
-	}
-}
-
 /* x,y 좌표 자유롭게 이동*/
 static inline uint32_t mm_to_steps(float mm)
 {
@@ -675,152 +447,6 @@ static inline uint32_t mm_to_steps(float mm)
     return steps;
 }
 
-// ---- x축 구동: TIM4
-static void start_x_move_mm(int32_t dx_mm)
-{
-	HAL_TIM_Base_Stop_IT(&htim4);
-	HAL_TIM_PWM_Stop(&htim4, TIM_CHANNEL_1);
-    if (dx_mm == 0) {
-        tim4_running = 0;
-
-        return;
-    }
-
-    uint32_t adx = (dx_mm >= 0) ? (uint32_t)dx_mm : (uint32_t)(-dx_mm);
-    uint32_t steps = mm_to_steps((float)adx);
-    step_target_tim4 = steps;
-
-    step_count_tim4 = 0;
-    tim4_running = 1;
-
-    if (dx_mm > 0) {
-        // ===== X+ (오른쪽) =====
-        // 너가 말한 규칙: X+는 PD1 = SET
-        HAL_GPIO_WritePin(GPIOD, GPIO_PIN_5, GPIO_PIN_SET);  // dir
-    } else {
-        // ===== X- (왼쪽) =====
-        HAL_GPIO_WritePin(GPIOD, GPIO_PIN_5, GPIO_PIN_RESET);  // dir
-    }
-
-//    ramp_x.total_steps = steps;
-//    ramp_x.arr_cur     = ramp_x.arr_slow;
-    ramp_prepare(&ramp_x, steps);
-    tim_set_arr_ccr50(&htim4, ramp_x.arr_cur);
-
-    HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_1);
-    HAL_TIM_Base_Start_IT(&htim4);
-}
-
-// ---- Y축 구동: TIM3 + TIM5 ----
-static void start_y_move_mm(int32_t dy_mm)
-{
-    if (dy_mm == 0) {
-        tim3_running = 0;
-        tim5_running = 0;
-
-        HAL_TIM_Base_Stop_IT(&htim3);
-		HAL_TIM_PWM_Stop(&htim3, TIM_CHANNEL_1);
-		HAL_TIM_Base_Stop_IT(&htim5);
-		HAL_TIM_PWM_Stop(&htim5, TIM_CHANNEL_1);
-        return;
-    }
-
-    uint32_t ady = (dy_mm >= 0) ? (uint32_t)dy_mm : (uint32_t)(-dy_mm);
-    uint32_t steps = mm_to_steps((float)ady);
-    step_target_tim3 = steps;
-    step_target_tim5 = steps;
-
-    step_count_tim3 = 0;
-    step_count_tim5 = 0;
-
-    tim3_running = 1;
-    tim5_running = 1;
-
-    if (dy_mm > 0) {
-        // ===== Y+ (위쪽) =====
-        // 너가 말한 규칙: Y+는 PD5=SET, PD6=SET
-        HAL_GPIO_WritePin(GPIOD, GPIO_PIN_1, GPIO_PIN_SET);  // dir
-        HAL_GPIO_WritePin(GPIOD, GPIO_PIN_3, GPIO_PIN_SET);  // dir
-
-    } else {
-        // ===== Y- (아래쪽) =====
-        HAL_GPIO_WritePin(GPIOD, GPIO_PIN_1, GPIO_PIN_RESET);  // dir
-        HAL_GPIO_WritePin(GPIOD, GPIO_PIN_3, GPIO_PIN_RESET);  // dir
-    }
-
-//    ramp_y.total_steps = steps;
-//    ramp_y.arr_cur     = ramp_y.arr_slow;
-
-    ramp_prepare(&ramp_y, steps);
-
-    // 둘 다 동일 ARR 적용
-    tim_set_arr_ccr50(&htim3, ramp_y.arr_cur);
-    tim_set_arr_ccr50(&htim5, ramp_y.arr_cur);
-
-    HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);
-    HAL_TIM_Base_Start_IT(&htim3);
-
-    HAL_TIM_PWM_Start(&htim5, TIM_CHANNEL_1);
-    HAL_TIM_Base_Start_IT(&htim5);
-}
-
-// ---- Z축 구동: TIM2 ----
-static void start_z_move_mm(int32_t dz_mm)
-{
-    // 안전하게 재시작
-    HAL_TIM_Base_Stop_IT(&htim2);
-    HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_1);
-
-    if (dz_mm == 0) {
-        tim2_running = 0;
-        return;
-    }
-
-    uint32_t adz = (dz_mm >= 0) ? (uint32_t)dz_mm : (uint32_t)(-dz_mm);
-    uint32_t steps = mm_to_steps((float)adz);
-    step_target_tim2 = steps;
-
-    step_count_tim2 = 0;
-    tim2_running = 1;
-
-    // 요구사항: +방향 SET, -방향 RESET
-    if (dz_mm > 0) {
-        HAL_GPIO_WritePin(GPIOD, GPIO_PIN_7, GPIO_PIN_SET);    // Z+
-    } else {
-        HAL_GPIO_WritePin(GPIOD, GPIO_PIN_7, GPIO_PIN_RESET);  // Z-
-    }
-
-//    ramp_z.total_steps = steps;
-//    ramp_z.arr_cur     = ramp_z.arr_slow;
-
-    ramp_prepare(&ramp_z, steps);
-    tim_set_arr_ccr50(&htim2, ramp_z.arr_cur);
-
-    HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1);
-    HAL_TIM_Base_Start_IT(&htim2);
-}
-
-void MoveToXYZ_mm(int32_t x_mm, int32_t y_mm, int32_t z_mm)
-{
-    if (move_in_progress) return;
-
-    int32_t dx_mm = x_mm - cur_x_mm;
-    int32_t dy_mm = y_mm - cur_y_mm;
-    int32_t dz_mm = z_mm - cur_z_mm;
-
-    pending_dx_mm = dx_mm;
-    pending_dy_mm = dy_mm;
-    pending_dz_mm = dz_mm;
-
-    move_in_progress = 1;
-
-    start_x_move_mm(dx_mm);
-    start_y_move_mm(dy_mm);
-    start_z_move_mm(dz_mm);
-
-    update_motion_done();	// task1 방식일 때 주석 해제, task2일때 주석 처리
-}
-
 // 가속 함수
 static inline void tim_set_arr_ccr50(TIM_HandleTypeDef *htim, uint32_t arr)
 {
@@ -829,67 +455,12 @@ static inline void tim_set_arr_ccr50(TIM_HandleTypeDef *htim, uint32_t arr)
 //    __HAL_TIM_SET_COUNTER(htim, 0);  // 위상 튐 현상 발생할 수 있기 떄문에 주석 처리
 }
 
-static inline void ramp_update(volatile Ramp_t *r, uint32_t step_now, TIM_HandleTypeDef *htim)
-{
-    const uint32_t N = r->total_steps;
-    if (N == 0) return;
-
-    uint32_t R = r->ramp_steps;
-    if (R > 0 && N <= (2U * R)) R = N / 2U;  // 삼각 프로파일
-
-    if (R == 0U) {
-        if (r->arr_cur != r->arr_fast) {
-            r->arr_cur = r->arr_fast;
-            tim_set_arr_ccr50(htim, r->arr_cur);
-        }
-        return;
-    }
-
-    uint32_t s = step_now;
-    uint32_t arr;
-
-    if (s <= R) {
-    	// 가속: slow -> fast (ARR 감소)
-    	uint64_t num = (uint64_t)(r->arr_slow - r->arr_fast) * (uint64_t)s;
-    	arr = r->arr_slow - (uint32_t)(num / R);
-    } else if (s >= (N - R)) {
-    	// 감속: fast -> slow
-    	uint32_t k = N - s;
-    	uint64_t num = (uint64_t)(r->arr_slow - r->arr_fast) * (uint64_t)k;
-    	arr = r->arr_slow - (uint32_t)(num / R);
-    } else { // 정속
-    	arr = r->arr_fast;
-    }
-
-    if (arr != r->arr_cur) {
-        r->arr_cur = arr;
-        tim_set_arr_ccr50(htim, arr);
-    }
-}
-
 // ====== 램프 준비: 이동 시작 시 1회만 계산 ======
 static inline void ramp_prepare(volatile Ramp_t *r, uint32_t total_steps)
 {
-    r->total_steps = total_steps;
-    r->arr_cur     = r->arr_slow;
-
-    // diff = slow - fast (ARR 감소가 가속)
-    r->diff = (r->arr_slow > r->arr_fast) ? (r->arr_slow - r->arr_fast) : 0U;
-
-    // 삼각 프로파일 처리: N <= 2R 이면 R_eff = N/2
-    uint32_t R_eff = r->ramp_steps;
-    if (R_eff > 0U && total_steps <= (2U * R_eff)) {
-        R_eff = total_steps / 2U;
-    }
-
-    // R_eff가 0이면 slope=0
-    if (R_eff == 0U || r->diff == 0U) {
-        r->slope_q16 = 0U;
-        return;
-    }
-
-    // (diff<<16)/R_eff : 여기서만 나눗셈 1회
-    r->slope_q16 = (uint32_t)(((uint64_t)r->diff << 16) / (uint64_t)R_eff);
+	r->total_steps = total_steps;
+	r->arr_cur = r->arr_slow;
+	r->diff = (r->arr_slow > r->arr_fast) ? (r->arr_slow - r->arr_fast) : 0U;
 }
 
 // ====== 램프 업데이트(고속): ISR에서 호출, 나눗셈 없음 ======
@@ -897,46 +468,32 @@ static inline void ramp_update_fast(volatile Ramp_t *r, uint32_t step_now, TIM_H
 {
     const uint32_t N = r->total_steps;
     if (N == 0U) return;
-
-    // slope가 0이면(=R_eff 0이거나 diff 0), 그냥 fast로 고정
-    if (r->slope_q16 == 0U) {
-        if (r->arr_cur != r->arr_fast) {
-            r->arr_cur = r->arr_fast;
-            tim_set_arr_ccr50(htim, r->arr_cur);
-        }
-        return;
-    }
-
-    // 다시 R_eff 계산(여긴 나눗셈 없음)
-    uint32_t R_eff = r->ramp_steps;
-    if (R_eff > 0U && N <= (2U * R_eff)) {
-        R_eff = N / 2U;
-    }
-    if (R_eff == 0U) {
-        // 극단 케이스
-        if (r->arr_cur != r->arr_fast) {
-            r->arr_cur = r->arr_fast;
-            tim_set_arr_ccr50(htim, r->arr_cur);
-        }
-        return;
-    }
-
-    uint32_t s = step_now;
     uint32_t arr;
+	uint32_t half = N / 2U;
+	if (half == 0U) {
+		arr = r->arr_slow;
+	}
+	else if (step_now <= half) {
+		// 전반부: 가속 slow -> fast
+		uint32_t t_q16 = (step_now << 16) / half;
 
-    if (s <= R_eff) {
-        // 가속: slow -> fast
-        uint32_t dec = (uint32_t)(((uint64_t)s * (uint64_t)r->slope_q16) >> 16);
-        arr = r->arr_slow - dec;
-    } else if (s >= (N - R_eff)) {
-        // 감속: fast -> slow
-        uint32_t k = N - s;
-        uint32_t dec = (uint32_t)(((uint64_t)k * (uint64_t)r->slope_q16) >> 16);
-        arr = r->arr_slow - dec;
-    } else {
-        // 정속
-        arr = r->arr_fast;
-    }
+		uint32_t t2 = (t_q16 * t_q16) >> 16;
+		uint32_t term = (3U << 16) - (2U * t_q16);
+		uint32_t s_q16 = (t2 * term) >> 16;
+
+		arr = r->arr_slow - ((r->diff * s_q16) >> 16);
+	}
+	else {
+		// 후반부: 감속 fast -> slow
+		uint32_t remain = N - step_now;
+		uint32_t t_q16 = (remain << 16) / half;
+
+		uint32_t t2 = (t_q16 * t_q16) >> 16;
+		uint32_t term = (3U << 16) - (2U * t_q16);
+		uint32_t s_q16 = (t2 * term) >> 16;
+
+		arr = r->arr_slow - ((r->diff * s_q16) >> 16);
+	}
 
     if (arr != r->arr_cur) {
         r->arr_cur = arr;
@@ -946,7 +503,7 @@ static inline void ramp_update_fast(volatile Ramp_t *r, uint32_t step_now, TIM_H
 
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
-    if (huart->Instance == huart3.Instance) // 또는 huart->Instance == USART1 이런 식
+    if (huart->Instance == huart3.Instance)
     {
         char c = (char)rx_ch;
 
@@ -981,6 +538,124 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
         HAL_UART_Receive_IT(&huart3, &rx_ch, 1);
     }
 }
+/********************************************/
+static void WaitMoveDone(void)
+{
+    while (move_in_progress) {
+//        update_motion_done();
+        osDelay(1);
+    }
+}
+
+void PickAndPlace_mm(int32_t pick_x, int32_t pick_y, int32_t place_x, int32_t place_y)
+{
+    int32_t safe_z  = 30;   // 이동 중 안전 높이
+    int32_t pick_z  = 0;    // 흡착 높이
+    int32_t place_z = 10;   // 적재 높이
+
+    // 1. 픽업 위치 상단 이동
+    MoveLinearXYZ_mm(pick_x, pick_y, safe_z);
+    WaitMoveDone();
+    osDelay(100);
+
+    // 2. 픽업 위치로 하강
+    MoveLinearXYZ_mm(pick_x, pick_y, pick_z);
+    WaitMoveDone();
+
+    // 3. 흡착 ON
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8, GPIO_PIN_RESET);
+    osDelay(300);
+
+    // 4. 상승
+    MoveLinearXYZ_mm(pick_x, pick_y, safe_z);
+    WaitMoveDone();
+    osDelay(100);
+
+    // 5. 적재 위치 상단 이동
+    MoveLinearXYZ_mm(place_x, place_y, safe_z);
+    WaitMoveDone();
+    osDelay(100);
+
+    // 6. 적재 높이로 하강
+    MoveLinearXYZ_mm(place_x, place_y, place_z);
+    WaitMoveDone();
+
+    // 7. 흡착 OFF
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8, GPIO_PIN_SET);
+    osDelay(300);
+
+    // 8. 다시 안전 높이로 상승
+    MoveLinearXYZ_mm(place_x, place_y, safe_z);
+    WaitMoveDone();
+}
+/********************************************/
+/*직선보간*/
+void MoveLinearXYZ_mm(int32_t x_mm, int32_t y_mm, int32_t z_mm)
+{
+    if (move_in_progress) return;
+
+    int32_t dx = x_mm - cur_x_mm;
+    int32_t dy = y_mm - cur_y_mm;
+    int32_t dz = z_mm - cur_z_mm;
+
+    uint32_t abs_dx = (dx >= 0) ? (uint32_t)dx : (uint32_t)(-dx);
+    uint32_t abs_dy = (dy >= 0) ? (uint32_t)dy : (uint32_t)(-dy);
+    uint32_t abs_dz = (dz >= 0) ? (uint32_t)dz : (uint32_t)(-dz);
+
+    linear_sx = mm_to_steps((float)abs_dx);
+    linear_sy = mm_to_steps((float)abs_dy);
+    linear_sz = mm_to_steps((float)abs_dz);
+
+    if (dx == 0) linear_sx = 0;
+    if (dy == 0) linear_sy = 0;
+    if (dz == 0) linear_sz = 0;
+
+    linear_total_steps = linear_sx;
+    if (linear_sy > linear_total_steps) linear_total_steps = linear_sy;
+    if (linear_sz > linear_total_steps) linear_total_steps = linear_sz;
+
+    if (linear_total_steps == 0) return;
+
+    // 방향 설정
+    HAL_GPIO_WritePin(GPIOD, GPIO_PIN_5, (dx > 0) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+
+    if (dy > 0) {
+        HAL_GPIO_WritePin(GPIOD, GPIO_PIN_1, GPIO_PIN_SET);
+        HAL_GPIO_WritePin(GPIOD, GPIO_PIN_3, GPIO_PIN_SET);
+    } else {
+        HAL_GPIO_WritePin(GPIOD, GPIO_PIN_1, GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOD, GPIO_PIN_3, GPIO_PIN_RESET);
+    }
+
+    HAL_GPIO_WritePin(GPIOD, GPIO_PIN_7, (dz > 0) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+
+    linear_step_index = 0;
+
+    err_x = 0;
+    err_y = 0;
+    err_z = 0;
+
+    pending_dx_mm = dx;
+    pending_dy_mm = dy;
+    pending_dz_mm = dz;
+
+    move_in_progress = 1;
+
+    ramp_prepare(&ramp_x, linear_total_steps);
+
+    // S-curve 시작 속도 적용
+    tim_set_arr_ccr50(&htim9, ramp_x.arr_cur);
+
+    // TIM4를 직선 보간용 기준 타이머로 사용
+    HAL_TIM_Base_Start_IT(&htim9);
+}
+
+static inline void STEP_PULSE(GPIO_TypeDef *port, uint16_t pin)
+{
+    port->BSRR = pin;              // HIGH
+    for (volatile int i = 0; i < 30; i++);	// 30->80 변경시 안정될 수 있음
+    port->BSRR = ((uint32_t)pin << 16); // LOW
+}
 /* USER CODE END 4 */
 
 /* USER CODE BEGIN Header_StartDefaultTask */
@@ -996,52 +671,9 @@ void StartDefaultTask(void *argument)
   /* Infinite loop */
   for(;;)
   {
-//	  MoveToXYZ_mm(10, 10, 10);
-//	  while (move_in_progress) { update_motion_done(); osDelay(1); }
-//	  osDelay(1000);
-//
-//	  MoveToXYZ_mm(200, 300, 200);
-//	  while (move_in_progress) { update_motion_done(); osDelay(1); }
-//	  osDelay(1000);
-//
-//	  MoveToXYZ_mm(150, 200, 100);
-//	  while (move_in_progress) { update_motion_done(); osDelay(1); }
-//	  osDelay(2000);
-
-	  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8, GPIO_PIN_SET);	// pump off
-	  osDelay(3000);	// 3초 대기
-
-	  MoveToXYZ_mm(0, 100, 20);	// 시작
-	  while (move_in_progress) { update_motion_done(); osDelay(1); }
-	  osDelay(100);
-
-	  MoveToXYZ_mm(0, 100, 0);	// 흡착
-	  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8, GPIO_PIN_RESET);	// pump on
-	  while (move_in_progress) { update_motion_done(); osDelay(1); }
-	  osDelay(100);
-
-	  MoveToXYZ_mm(0, 100, 20);	// 수직 상승
-	  while (move_in_progress) { update_motion_done(); osDelay(1); }
-	  osDelay(100);
-
-	  MoveToXYZ_mm(240, 273, 100);	// 적재위치로 이동
-	  while (move_in_progress) { update_motion_done(); osDelay(1); }
-	  osDelay(100);
-
-	  MoveToXYZ_mm(240, 273, 40);	// 적재위치 직전 위치로 이동
-	  while (move_in_progress) { update_motion_done(); osDelay(1); }
-	  osDelay(100);
-
-	  MoveToXYZ_mm(240, 273, 10);	// 적재
-
-	  while (move_in_progress) { update_motion_done(); osDelay(1); }
-	  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8, GPIO_PIN_SET);	// pump off
-	  osDelay(100);
-
-	  MoveToXYZ_mm(0, 100, 20);	// 원점
-	  while (move_in_progress) { update_motion_done(); osDelay(1); }
-	  osDelay(10000);
-
+	  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8, GPIO_PIN_SET); // pump off
+	  osDelay(3000);
+	  PickAndPlace_mm(0, 100, 240, 273);
 	  osDelay(1);
   }
   /* USER CODE END 5 */
@@ -1060,18 +692,6 @@ void StartTask02(void *argument)
   /* Infinite loop */
   for(;;)
   {
-//	  if (uart_cmd_ready)
-//	  {
-//		  uart_cmd_ready = 0;
-//
-//		  MoveToXYZ_mm(uart_x, uart_y, uart_z);
-//
-//		  // 이동 완료까지 대기(너 코드 방식 유지)
-//		  while (move_in_progress) {
-//			  update_motion_done();
-//			  osDelay(1);
-//		  }
-//	  }
 	  osDelay(1);
   }
   /* USER CODE END StartTask02 */
@@ -1123,71 +743,51 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     HAL_IncTick();
   }
   /* USER CODE BEGIN Callback 1 */
-  /* x, y, z 좌표*/
-	// ----- Z (TIM2) -----
-	if (htim->Instance == TIM2 && tim2_running)
-	{
-		step_count_tim2++;
-//		ramp_update(&ramp_z, step_count_tim2, &htim2);
-		ramp_update_fast(&ramp_z, step_count_tim2, &htim2);
+  if (htim->Instance == TIM9 && move_in_progress)
+  {
+      linear_step_index++;
 
-		if (step_count_tim2 >= step_target_tim2)
-		{
-			tim2_running = 0U;
-			HAL_TIM_Base_Stop_IT(&htim2);
-			HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_1);
-		}
-	    return;
-	}
-	// ----- Y (TIM3) -----
-	if (htim->Instance == TIM3 && tim3_running)
-	{
-		step_count_tim3++;
-//		ramp_update(&ramp_y, step_count_tim3, &htim3);
-		ramp_update_fast(&ramp_y, step_count_tim3, &htim3);
-//		tim_set_arr_ccr50(&htim5, ramp_y.arr_cur);   // ✅ Y2도 같은 ARR로 강제 동기
+      /* X축 Bresenham */
+      err_x += linear_sx;
+      if (err_x >= linear_total_steps) {
+          STEP_PULSE(GPIOD, GPIO_PIN_12);
+          err_x -= linear_total_steps;
+      }
 
-		if (step_count_tim3 >= step_target_tim3)
-		{
-			tim3_running = 0U;
-			HAL_TIM_Base_Stop_IT(&htim3);
-			HAL_TIM_PWM_Stop(&htim3, TIM_CHANNEL_1);
-		}
-		return;
-	}
+      /* Y축 Bresenham */
+      err_y += linear_sy;
+      if (err_y >= linear_total_steps) {
+          STEP_PULSE(GPIOA, GPIO_PIN_6);
+          STEP_PULSE(GPIOA, GPIO_PIN_0);
+          err_y -= linear_total_steps;
+      }
 
-	// ----- X (TIM4) -----
-	if (htim->Instance == TIM4 && tim4_running)
-	{
-		step_count_tim4++;
-//		ramp_update(&ramp_x, step_count_tim4, &htim4);
-		ramp_update_fast(&ramp_x, step_count_tim4, &htim4);
+      /* Z축 Bresenham */
+      err_z += linear_sz;
+      if (err_z >= linear_total_steps) {
+          STEP_PULSE(GPIOA, GPIO_PIN_5);
+          err_z -= linear_total_steps;
+      }
 
-		if (step_count_tim4 >= step_target_tim4)
-		{
-			tim4_running = 0U;
-			HAL_TIM_Base_Stop_IT(&htim4);
-			HAL_TIM_PWM_Stop(&htim4, TIM_CHANNEL_1);
-		}
-	    return;
-	}
+      ramp_update_fast(&ramp_x, linear_step_index, &htim9);
 
-	// ----- Y (TIM5) -----
-	if (htim->Instance == TIM5 && tim5_running)
-	{
-		step_count_tim5++;
-//		ramp_update(&ramp_y, step_count_tim5, &htim5);
-		ramp_update_fast(&ramp_y, step_count_tim5, &htim5);
+      if (linear_step_index >= linear_total_steps && err_x == 0 && err_y == 0 && err_z == 0)
+      {
+          HAL_TIM_Base_Stop_IT(&htim9);
 
-	    // 램프 계산은 TIM3에서만 했으니 여기선 종료만
-	    if (step_count_tim5 >= step_target_tim5)
-		{
-			tim5_running = 0;
-			HAL_TIM_Base_Stop_IT(&htim5);
-			HAL_TIM_PWM_Stop(&htim5, TIM_CHANNEL_1);
-		}
-	    return;
-	}
+          move_in_progress = 0;
+
+          cur_x_mm += pending_dx_mm;
+          cur_y_mm += pending_dy_mm;
+          cur_z_mm += pending_dz_mm;
+
+          pending_dx_mm = 0;
+          pending_dy_mm = 0;
+          pending_dz_mm = 0;
+      }
+
+      return;
+  }
   /* USER CODE END Callback 1 */
 }
 
